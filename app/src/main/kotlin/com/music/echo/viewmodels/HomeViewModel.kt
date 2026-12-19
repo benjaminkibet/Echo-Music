@@ -37,12 +37,15 @@ import echo.music.iad1tya.constants.ShowHomeHeroCarouselKey
 import echo.music.iad1tya.constants.SongSortType
 import echo.music.iad1tya.db.MusicDatabase
 import echo.music.iad1tya.db.entities.Album
+import echo.music.iad1tya.db.entities.ArtistEntity
 import echo.music.iad1tya.db.entities.LocalItem
 import echo.music.iad1tya.db.entities.Song
 import echo.music.iad1tya.db.entities.SpeedDialItem
 import echo.music.iad1tya.extensions.filterVideoSongs
 import echo.music.iad1tya.extensions.toEnum
 import echo.music.iad1tya.models.SimilarRecommendation
+import echo.music.iad1tya.models.toMediaMetadata
+import echo.music.iad1tya.models.toSongEntity
 import echo.music.iad1tya.utils.PodcastProgress
 import echo.music.iad1tya.utils.SyncUtils
 import echo.music.iad1tya.utils.dataStore
@@ -420,7 +423,9 @@ constructor(
   private suspend fun getQuickPicks() {
     val preferences = context.dataStore.data.first()
     val hideVideoSongs = preferences[HideVideoSongsKey] ?: false
-    val hidden = database.hiddenFromQuickPicksSongIds().first().toSet()
+    val disliked =
+      context.dataStore.get(DislikedSongsKey, emptySet()).map { it.substringBefore("||") }.toSet()
+    val hidden = database.hiddenFromQuickPicksSongIds().first().toSet() + disliked
     fun List<Song>.eligible() =
       filterQuickPickSongs(
         this,
@@ -431,33 +436,83 @@ constructor(
       )
     when (quickPicksEnum.first()) {
       QuickPicks.QUICK_PICKS -> {
-        val relatedSongs = database.quickPicks().first().eligible()
-        val forgotten = database.forgottenFavorites().first().eligible().take(8)
+        // Familiar tracks (kept as a minority so the row still feels personal)
+        val familiar =
+          (database.quickPicks().first().eligible() + database.forgottenFavorites().first().eligible())
+            .distinctBy { it.id }
+            .shuffled()
+            .take(6)
 
-        val recentSong = database.events().first().firstOrNull()?.song
-        val ytSimilarSongs = mutableListOf<Song>()
+        // Discovery: blend "related" tracks from several taste seeds instead of one song,
+        // and keep tracks that are NOT already in the local library.
+        val recentSeeds =
+          database.events().first().mapNotNull { it.song?.id }.distinct().take(5)
+        val topSeeds =
+          database
+            .mostPlayedSongs(System.currentTimeMillis() - 86_400_000L * 14, limit = 5)
+            .first()
+            .map { it.id }
+        // Recent plays weigh most, then the all-round favourites of the last 2 weeks.
+        val weightedSeeds =
+          recentSeeds.mapIndexed { i, id -> id to (5 - i).toDouble() } +
+            topSeeds.map { id -> id to 2.0 }
+        val seedIds = weightedSeeds.map { it.first }.toSet()
 
-        if (recentSong != null) {
-          val endpoint =
-            YouTube.next(WatchEndpoint(videoId = recentSong.id)).getOrNull()?.relatedEndpoint
-          if (endpoint != null) {
-            YouTube.related(endpoint).onSuccess { page ->
-              page.songs.take(10).forEach { ytSong ->
-                database.song(ytSong.id).first()?.let { localSong ->
-                  if (!hideVideoSongs || !localSong.song.isVideo) {
-                    ytSimilarSongs.add(localSong)
+        val scores = HashMap<String, Double>()
+        val items = HashMap<String, com.music.innertube.models.SongItem>()
+        coroutineScope {
+          weightedSeeds
+            .distinctBy { it.first }
+            .map { (seedId, weight) ->
+              async(Dispatchers.IO) {
+                withTimeoutOrNull(12_000) {
+                  val endpoint =
+                    YouTube.next(WatchEndpoint(videoId = seedId)).getOrNull()?.relatedEndpoint
+                  val related =
+                    endpoint?.let { YouTube.related(it).getOrNull()?.songs }.orEmpty()
+                  related.take(20).mapIndexed { rank, item ->
+                    // Higher rank in YouTube's list => higher score
+                    Pair(item, weight * (1.0 - rank / 25.0))
                   }
                 }
+                  .orEmpty()
               }
             }
-          }
+            .awaitAll()
+            .flatten()
+            .forEach { (item, score) ->
+              if (item.id !in seedIds) {
+                // A track suggested by several seeds accumulates score => genuinely on-taste.
+                scores[item.id] = (scores[item.id] ?: 0.0) + score
+                items.putIfAbsent(item.id, item)
+              }
+            }
         }
 
-        val combined = (relatedSongs + forgotten + ytSimilarSongs).eligible().shuffled().take(20)
+        val discovered =
+          items.values
+            .sortedByDescending { scores[it.id] ?: 0.0 }
+            .take(60)
+            .map { item ->
+              database.song(item.id).first()
+                ?: Song(
+                  song = item.toMediaMetadata().toSongEntity(),
+                  artists = item.artists.mapNotNull { a ->
+                    a.id?.let { id -> ArtistEntity(id = id, name = a.name) }
+                  },
+                )
+            }
+            .eligible()
+            // Top-scored pool is shuffled lightly so the row still changes on refresh.
+            .let { top -> top.take(30).shuffled() + top.drop(30) }
+            .take(14)
+
+        // Interleave: mostly new, with some familiar tracks sprinkled in.
+        val combined = (discovered + familiar).distinctBy { it.id }.take(20)
 
         quickPicksSource.value =
           combined
-            .ifEmpty { relatedSongs.shuffled().take(20) }
+            .ifEmpty { database.quickPicks().first().eligible().shuffled().take(20) }
             .ifEmpty {
               database.songs(SongSortType.CREATE_DATE, true).first().eligible().shuffled().take(20)
             }
@@ -632,8 +687,9 @@ constructor(
           .mostPlayedArtists(fromTimeStamp, limit = 15)
           .first()
           .filter { it.artist.isYouTubeArtist }
+          .take(8) // list is already ordered by most played
           .shuffled()
-          .take(4)
+          .take(5)
           .map { artist ->
             async(Dispatchers.IO) {
               val items = mutableListOf<YTItem>()
@@ -661,8 +717,9 @@ constructor(
           .mostPlayedSongs(fromTimeStamp, limit = 15)
           .first()
           .filter { it.album != null }
+          .take(8) // most played first
           .shuffled()
-          .take(3)
+          .take(4)
           .map { song ->
             async(Dispatchers.IO) {
               val endpoint =
@@ -672,14 +729,13 @@ constructor(
               SimilarRecommendation(
                 title = song,
                 items =
-                  (page.songs.shuffled().take(10) +
-                      page.albums.shuffled().take(5) +
-                      page.artists.shuffled().take(3) +
-                      page.playlists.shuffled().take(3))
+                  (page.songs.take(10) +
+                      page.albums.take(5) +
+                      page.artists.take(3) +
+                      page.playlists.take(3))
                     .distinctBy { it.id }
                     .filterExplicit(hideExplicit)
                     .filterVideoSongs(hideVideoSongs)
-                    .shuffled()
                     .ifEmpty {
                       return@async null
                     },
